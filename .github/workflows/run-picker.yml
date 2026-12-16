@@ -1,24 +1,25 @@
 name: A股选股定时运行
 
 # 定时触发（北京时间）：06:37 / 08:37 / 10:37 / 12:37 / 13:07 / 13:37 / 14:07
-# 七个触发点 + 「gate + 时间窗」检查。GitHub 定时调度延迟严重且不可预测——
-# 本仓库实测：计划 06:07 实际 08:26 触发（+2.3h）；计划 14:07 实际 19:35/21:58
-# 触发（+5.5~8h）；甚至整天丢弃（10-12、10-13 两天无任何 schedule run）。
-# 单靠猜 cron 永远定不准，所以让 workflow 自己吸收延迟，每个触发先做检查：
+# / 17:37 / 20:37 九个触发点 + 「gate + 凌晨下界」检查（2026-12-16 重做）。
 #
+# 历史：原设计赌「调度延迟 0~7h → 触发总有一个落进 13:10 前后窗口」，但
+# 2026-12 中旬起 GitHub schedule 延迟恶化到 +11h~+16h 且伴随整天丢弃
+# （12-15 的 4 档白天触发全部延迟到 12-16 凌晨 00:12~06:05 才到达）——
+# 「早于 10:10 跳过，赌后续触发点会跑」变成链式跳过，12-15/12-16 两天
+# 零真跑（每天 ~7 个 run 全是秒退假成功）。另一个触发点 10:08 到达，
+# 距 13:10 差 2 分钟被拒。
+#
+# 新策略「到达即跑」：不再赌延迟、不再睡眠等待——
 #   - 当天已成功跑过（gate 标记）→ 秒退，不装环境；
-#   - 距北京时间 13:10 超过 3 小时 → 本轮太早，直接跳过（纯调度冗余）；
-#   - 距 13:10 不足 3 小时 → 睡到 13:10 开跑（吸收调度延迟）；
-#   - 已过 13:10 → 立即开跑。
-#
-# 效果：调度延迟 0~7h 的触发都落在 10:10~13:41 窗口内 → 选股 13:10~13:41
-# 开跑（job 全程约 20 分钟），**14:00 前完成**；延迟 >7h 的极端天，第一个
-# 到达的触发立即跑（傍晚出结果，不空缺）。各触发点的分工：
-#   06:37 → 吸收 5~7h 延迟；08:37 → 吸收 3~5h；10:37 → 吸收 1~3h；
-#   12:37 → 吸收 ~1h；13:07/13:37 → 准点到达即命中窗口（~13:30/~13:57 完成）；
-#   14:07 → 全天触发都被丢弃时的最后保险（~14:30 完成）。
-# 第一个成功的 run 写 gate 标记，当天后续触发秒退；失败的 run 不写 gate，
-# 后续触发自动重试。手动 Run workflow 忽略 gate 与时间窗，总是真跑。
+#   - 北京时间 06:00 前到达 → 跳过（行情快照是前天收盘，等白天触发）；
+#   - 其余到达且当天 gate 未写 → **立即开跑**（第一个到达者跑完写 gate，
+#     当天后续触发秒退；失败的 run 不写 gate，后续触发自动重试）。
+# 效果：只要当天 06:00 后有任意一个触发到达（近几天每天早晨 06:00~10:10
+# 稳定有 3~5 个延迟到达），就出当天报告。数据时点随到达时刻浮动（多数
+# 早晨跑=昨日收盘 K 线+当日竞价/早盘快照；盘后到达=当日收盘数据）。
+# 深夜两档（17:37/20:37）用于白天档被延迟/丢弃时提供盘后到达点。
+# 手动 Run workflow 忽略 gate，总是真跑。
 #
 # 时区换算：北京 06:37 = UTC 前日 22:37（cron 星期为 0-4）；其余为 UTC 同日
 # 1-5。前置：仓库 Settings → Secrets and variables → Actions 添加
@@ -26,17 +27,19 @@ name: A股选股定时运行
 
 on:
   schedule:
-    - cron: "37 22 * * 0-4"  # 北京 06:37（吸收 5~7h 调度延迟）
-    - cron: "37 0 * * 1-5"   # 北京 08:37（吸收 3~5h）
-    - cron: "37 2 * * 1-5"   # 北京 10:37（吸收 1~3h）
-    - cron: "37 4 * * 1-5"   # 北京 12:37（吸收 ~1h）
-    - cron: "7 5 * * 1-5"    # 北京 13:07（准点即命中窗口）
-    - cron: "37 5 * * 1-5"   # 北京 13:37（~13:57 前完成）
-    - cron: "7 6 * * 1-5"    # 北京 14:07（最后保险）
+    - cron: "37 22 * * 0-4"  # 北京 06:37
+    - cron: "37 0 * * 1-5"   # 北京 08:37
+    - cron: "37 2 * * 1-5"   # 北京 10:37
+    - cron: "37 4 * * 1-5"   # 北京 12:37
+    - cron: "7 5 * * 1-5"    # 北京 13:07
+    - cron: "37 5 * * 1-5"   # 北京 13:37
+    - cron: "7 6 * * 1-5"    # 北京 14:07
+    - cron: "37 9 * * 1-5"   # 北京 17:37（盘后档：白天触发全延迟/丢弃时兜底）
+    - cron: "37 12 * * 1-5"  # 北京 20:37（盘后档）
   workflow_dispatch: {}
 
 # 并发控制：同一时间只跑一个，排队而非并发。多个触发的 run 重叠时，先到者
-# （可能正在睡到 13:10）跑完写 gate，排队的下一个读 gate 秒退，天然防双跑。
+# 跑完写 gate，排队的下一个读 gate 秒退，天然防双跑。
 concurrency:
   group: stock-picker
   cancel-in-progress: false
@@ -47,7 +50,7 @@ permissions:
 jobs:
   pick:
     runs-on: ubuntu-latest
-    timeout-minutes: 240  # 最长 = 睡 3h + 装环境 + 跑 ~20m（hosted 上限 6h，留余量）
+    timeout-minutes: 120  # 真跑 ~20m（无睡眠等待；hosted 上限 6h，留余量防 LLM 挂起）
     steps:
       - uses: actions/checkout@v4
 
@@ -60,32 +63,23 @@ jobs:
           restore-keys: |
             run-gate-
 
-      - name: gate + 时间窗检查（已跑秒退 / 太早跳过 / 未到点等待）
+      - name: gate + 凌晨下界检查（已跑秒退 / 凌晨跳过 / 其余到达即跑）
         id: precheck
         run: |
           TODAY=$(TZ='Asia/Shanghai' date +%F)   # 按北京时间判定"同一天"
+          HOUR=$(TZ='Asia/Shanghai' date +%-H)   # 0~23（无前导零）
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "手动触发，忽略 gate 与时间窗，强制运行"
+            echo "手动触发，忽略 gate，强制运行"
             echo "skip=false" >> "$GITHUB_OUTPUT"
           elif [ -f .run_gate ] && [ "$(cat .run_gate)" = "$TODAY" ]; then
             echo "今天（$TODAY）已有成功的 run，跳过"
             echo "skip=true" >> "$GITHUB_OUTPUT"
+          elif [ "$HOUR" -lt 6 ]; then
+            echo "现在 $(TZ='Asia/Shanghai' date '+%H:%M')，凌晨时段（06:00 前）行情快照是前天收盘，本轮跳过（白天触发点会跑）"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
           else
-            TARGET=$(TZ='Asia/Shanghai' date -d '13:10' +%s)  # 今天 13:10（北京）
-            NOW=$(TZ='Asia/Shanghai' date +%s)
-            DIFF=$(( TARGET - NOW ))
-            if [ "$DIFF" -gt 10800 ]; then
-              echo "现在 $(TZ='Asia/Shanghai' date '+%H:%M')，距 13:10 超过 3 小时，本轮跳过（后续触发点会跑）"
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-            elif [ "$DIFF" -gt 0 ]; then
-              echo "现在 $(TZ='Asia/Shanghai' date '+%H:%M')，距 13:10 还有 $((DIFF / 60)) 分钟，等待到点…"
-              while [ "$(TZ='Asia/Shanghai' date +%s)" -lt "$TARGET" ]; do sleep 300; done
-              echo "到点（$(TZ='Asia/Shanghai' date '+%H:%M')），开始运行"
-              echo "skip=false" >> "$GITHUB_OUTPUT"
-            else
-              echo "已过 13:10（现在 $(TZ='Asia/Shanghai' date '+%H:%M')），立即运行"
-              echo "skip=false" >> "$GITHUB_OUTPUT"
-            fi
+            echo "gate 未写（$TODAY），现在 $(TZ='Asia/Shanghai' date '+%H:%M')，立即运行"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
       # K线/清单磁盘缓存 + 复盘策略版本 + 历史 run 报告：restore-keys 恢复
