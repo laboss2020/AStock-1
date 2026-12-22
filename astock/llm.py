@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 from typing import Any
@@ -111,6 +112,33 @@ class LLMClient:
                 timeout=self._timeout,
             ),
         )
+        # 次级跨通道兜底：主通道（含 NIM 内 404 备选链）彻底失败后，再切到独立
+        # OpenAI 兼容平台重试一次。复用 probe_llm.py 的 ASTOCK_FALLBACK_* 三值——
+        # 本机跑 main.py 不经 probe，这是让 .env 里那三行（如 agnes）真正生效的
+        # 唯一路径。三值齐全且 base_url 与主通道不同才启用（同 URL 切过去无意义）；
+        # 惰性构造——不启用则 self._secondary 为 None，零开销、零网络。
+        fb_url = os.environ.get("ASTOCK_FALLBACK_BASE_URL", "").strip()
+        fb_key = os.environ.get("ASTOCK_FALLBACK_KEY", "").strip()
+        fb_model = os.environ.get("ASTOCK_FALLBACK_MODEL", "").strip()
+        self._secondary = None
+        if fb_url and fb_key and fb_model and fb_url != base_url:
+            self._secondary = {
+                "client": OpenAI(
+                    api_key=fb_key,
+                    base_url=fb_url,
+                    timeout=self._timeout,
+                    max_retries=0,
+                    http_client=httpx.Client(
+                        trust_env=config.llm_trust_env,
+                        timeout=self._timeout,
+                    ),
+                ),
+                "model": fb_model,
+                # 次级走 openai_compatible 语义：不发 NIM 的 chat_template_kwargs
+                # （思考参数），避免第三方网关 400 拒绝。
+                "disable_thinking": False,
+            }
+            logger.info("启用次级通道兜底：%s（model=%s）", fb_url, fb_model)
 
     # -- core ------------------------------------------------------------
 
@@ -122,7 +150,36 @@ class LLMClient:
         temperature: float = 0.3,
         max_tokens: int = 4096,
     ) -> str:
-        """One chat completion. Retries transient errors with backoff; on a
+        """Primary channel first; when it is fully exhausted (timeout /
+        connection / 5xx / NIM-internal 404 chain depleted) and a secondary
+        channel is configured (ASTOCK_FALLBACK_BASE_URL/_KEY/_MODEL), retry
+        once there before giving up. This is what makes a .env cross-channel
+        fallback (e.g. agnes) actually usable from a local run, which never
+        goes through probe_llm.py — timeouts are not 404s, so neither the
+        NIM-internal 404 chain nor the probe-time switch would catch them."""
+        try:
+            return self._chat_primary(
+                system, user, json_mode, temperature, max_tokens)
+        except LLMError as err:
+            sec = self._secondary
+            if sec is None:
+                raise
+            logger.warning(
+                "主通道 %s 彻底失败（%s），切次级通道 %s 重试一次",
+                self.model, str(err).splitlines()[0][:80], sec["model"])
+            return self._chat_on(
+                sec["client"], sec["model"], sec["disable_thinking"],
+                system, user, json_mode, temperature, max_tokens)
+
+    def _chat_primary(
+        self,
+        system: str,
+        user: str,
+        json_mode: bool = False,
+        temperature: float = 0.3,
+        max_tokens: int = 4096,
+    ) -> str:
+        """Primary channel only. Retries transient errors with backoff; on a
         404 "model/function not found" (providers rotate their catalogs)
         switches to the next fallback model and restarts the retry loop —
         the switch sticks for all later calls of this client."""
@@ -202,6 +259,77 @@ class LLMClient:
                     f"LLM 调用重试 {self.config.llm_max_retries} 次后仍失败：{last_err}\n"
                     f"provider={self.config.provider} model={self.model}"
                 ) from last_err
+
+    def _chat_on(
+        self,
+        client: "OpenAI",
+        model: str,
+        disable_thinking: bool,
+        system: str,
+        user: str,
+        json_mode: bool,
+        temperature: float,
+        max_tokens: int,
+    ) -> str:
+        """Same retry + empty-content loop, pinned to one client+model (the
+        secondary channel). No 404 model-chain: the secondary is a single
+        OpenAI-compatible endpoint, so a 404 there is just a hard failure
+        and the retry budget is spent on it like any other transient error."""
+        last_err: Exception | None = None
+        for attempt in range(self.config.llm_max_retries + 1):
+            try:
+                kwargs: dict[str, Any] = {
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": user},
+                    ],
+                    "temperature": temperature,
+                    "max_tokens": max_tokens,
+                }
+                if json_mode:
+                    kwargs["response_format"] = {"type": "json_object"}
+                if disable_thinking:
+                    kwargs["extra_body"] = {
+                        "chat_template_kwargs": {
+                            "thinking": False,
+                            "enable_thinking": False,
+                        },
+                    }
+                resp = client.chat.completions.create(**kwargs)
+                msg = resp.choices[0].message
+                content = msg.content or ""
+                if not content.strip():
+                    finish = resp.choices[0].finish_reason
+                    if finish == "length":
+                        max_tokens += 2048
+                    last_err = ValueError("empty response")
+                    delay = self.config.llm_retry_delay * (2**attempt)
+                    logger.warning(
+                        "次级通道 LLM 调用第 %d 次失败（empty content），%.0fs 后重试",
+                        attempt + 1, delay)
+                    time.sleep(delay)
+                    continue
+                return content
+            except _RETRYABLE as err:
+                last_err = err
+            except APIStatusError as err:
+                if _is_retryable_status(err):
+                    last_err = err
+                else:
+                    raise LLMError(
+                        f"次级通道 LLM 请求失败（HTTP {getattr(err, 'status_code', '?')}）：{err}\n"
+                        f"base_url={getattr(client, 'base_url', '?')} model={model}"
+                    ) from err
+            delay = self.config.llm_retry_delay * (2**attempt)
+            logger.warning(
+                "次级通道 LLM 调用第 %d 次失败（%s），%.0fs 后重试",
+                attempt + 1, str(last_err)[:120], delay)
+            time.sleep(delay)
+        raise LLMError(
+            f"次级通道 LLM 调用重试 {self.config.llm_max_retries} 次后仍失败：{last_err}\n"
+            f"model={model}"
+        ) from last_err
 
     def _switch_model_if_missing(self, err: APIStatusError, tried: set[str]) -> bool:
         """404 "Function/Model not found" → the catalog dropped the model

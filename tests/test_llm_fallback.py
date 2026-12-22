@@ -9,12 +9,17 @@ from types import SimpleNamespace
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import httpx
-from openai import APIStatusError
+from openai import APITimeoutError, APIStatusError
 
 from astock.config import load_config
-from astock.llm import LLMClient
+from astock.llm import LLMClient, LLMError
 
 URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+
+# 跨通道次级兜底三值（.env / probe_llm.py 用同名）；测试默认清掉，
+# 否则 load_dotenv 读入的 agnes 值会让现有 404/超时报错断言意外掉档。
+_FB_ENV = ("ASTOCK_FALLBACK_BASE_URL", "ASTOCK_FALLBACK_KEY",
+           "ASTOCK_FALLBACK_MODEL")
 
 
 def _status_err(status: int, detail: str) -> APIStatusError:
@@ -54,14 +59,28 @@ class _FakeAPI:
         return item
 
 
-def _client(model: str, fallback_env: str) -> LLMClient:
+def _client(model: str, fallback_env: str, secondary: bool = False) -> LLMClient:
+    """secondary=False：清掉 ASTOCK_FALLBACK_* 三值，次级通道不启用（现有 404
+    /报错 断言依赖此行为）；secondary=True：设三值启用次级通道。"""
     os.environ["ASTOCK_FALLBACK_MODELS"] = fallback_env
+    saved = {k: os.environ.get(k) for k in _FB_ENV}
     try:
+        if secondary:
+            os.environ["ASTOCK_FALLBACK_BASE_URL"] = "https://backup.example/v1"
+            os.environ["ASTOCK_FALLBACK_KEY"] = "backup-key"
+            os.environ["ASTOCK_FALLBACK_MODEL"] = "backup/model"
+        else:
+            for k in _FB_ENV:
+                os.environ.pop(k, None)
         cfg = load_config(api_key="mock-key", provider="nim", model=model)
-        llm = LLMClient(cfg)
+        return LLMClient(cfg)
     finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
         os.environ.pop("ASTOCK_FALLBACK_MODELS", None)
-    return llm
 
 
 def _play(llm: LLMClient, script: list):
@@ -70,8 +89,17 @@ def _play(llm: LLMClient, script: list):
     return api
 
 
+def _play_secondary(llm: LLMClient, script: list):
+    """把次级通道 client 换成 fake（避免真调网络），返回 fake。"""
+    api = _FakeAPI(script)
+    llm._secondary["client"] = SimpleNamespace(chat=SimpleNamespace(completions=api))
+    return api
+
+
 def _cleanup():
     os.environ.pop("ASTOCK_FALLBACK_MODELS", None)
+    for k in _FB_ENV:
+        os.environ.pop(k, None)
 
 
 def test_404_switches_and_succeeds():
@@ -115,6 +143,66 @@ def test_non404_no_switch():
     assert llm.model == "m/primary", "401 must not switch models"
     assert api.calls == 1, "401 must not retry"
     print("  401 不切换不重试 OK")
+
+
+def _timeout_err() -> APITimeoutError:
+    return APITimeoutError(request=httpx.Request("POST", URL))
+
+
+def test_timeout_switches_to_secondary():
+    """主通道超时（不是 404）重试耗尽 → 切次级通道（.env 的 agnes 语义）→ 成功。
+    这正是 2026-12-18 复盘「Request timed out」没掉到 agnes 的修复。"""
+    llm = _client("m/primary", "", secondary=True)
+    assert llm._secondary is not None
+    llm.config.llm_retry_delay = 0  # 避免测试里 5/10s 退避实睡
+    primary = _play(llm, [_timeout_err(), _timeout_err(), _timeout_err()])
+    secondary = _play_secondary(llm, [_ok("OK-FB")])
+    out = llm.chat("sys", "user")
+    assert out == "OK-FB"
+    assert primary.calls == 3, f"主通道应耗尽 3 次，got {primary.calls}"
+    assert secondary.calls == 1, f"次级通道应成功 1 次，got {secondary.calls}"
+    print("  主通道超时 → 切次级通道成功 OK")
+
+
+def test_secondary_disabled_without_env():
+    """未配 ASTOCK_FALLBACK_* → 无次级通道；主通道超时重试耗尽直接抛 LLMError。"""
+    llm = _client("m/primary", "")  # secondary=False
+    assert llm._secondary is None, "no fallback env → secondary must be None"
+    llm.config.llm_retry_delay = 0
+    _play(llm, [_timeout_err(), _timeout_err(), _timeout_err()])
+    try:
+        llm.chat("sys", "user")
+        raise AssertionError("should raise LLMError: no secondary channel")
+    except LLMError:
+        pass
+    print("  未配次级 env → 超时直接报错 OK")
+
+
+def test_secondary_skipped_when_same_url():
+    """主通道 base_url 与次级同 URL（openai_compatible 直指 agnes）→ 次级不启用
+    （切到同一家没意义）。"""
+    saved = {k: os.environ.get(k) for k in _FB_ENV}
+    try:
+        for k in _FB_ENV:
+            os.environ.pop(k, None)
+        os.environ["ASTOCK_BASE_URL"] = "https://backup.example/v1"
+        os.environ["OPENAI_COMPATIBLE_API_KEY"] = "k0"
+        os.environ["ASTOCK_FALLBACK_BASE_URL"] = "https://backup.example/v1"
+        os.environ["ASTOCK_FALLBACK_KEY"] = "bk"
+        os.environ["ASTOCK_FALLBACK_MODEL"] = "backup/model"
+        cfg = load_config(api_key="mock-key", provider="openai_compatible",
+                          model="backup/model")
+        llm = LLMClient(cfg)
+        assert llm._secondary is None, "same-URL secondary must be skipped"
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        os.environ.pop("ASTOCK_BASE_URL", None)
+        os.environ.pop("OPENAI_COMPATIBLE_API_KEY", None)
+    print("  次级与主同 URL → 不启用 OK")
 
 
 def test_nim_builtin_defaults():
@@ -356,6 +444,9 @@ def main() -> int:
     test_404_switch_sticks_for_next_calls()
     test_404_exhausted_raises()
     test_non404_no_switch()
+    test_timeout_switches_to_secondary()
+    test_secondary_disabled_without_env()
+    test_secondary_skipped_when_same_url()
     test_nim_builtin_defaults()
     test_primary_excluded_from_chain()
     test_first_dict_helper()
