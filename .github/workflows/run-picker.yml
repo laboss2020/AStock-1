@@ -144,6 +144,13 @@ jobs:
           ASTOCK_FALLBACK_MODELS: ${{ steps.llmprobe.outputs.fallback || '' }}
           ASTOCK_BASE_URL: ${{ steps.llmprobe.outputs.base_url || '' }}
           OPENAI_COMPATIBLE_API_KEY: ${{ secrets.ASTOCK_FALLBACK_KEY }}
+          # 次级跨通道兜底（llm.py 2026-12-22）：主通道彻底失败后 llm.py 切这三个
+          # secret 组成的独立 OpenAI 兼容通道再试一次。probe 选了 NIM → 次级=agnes，
+          # 治 NIM 中途黑洞；probe 选了 agnes → 主通道=agnes、次级同 base_url 被
+          # llm.py 跳过（同 URL 无意义），无副作用。secret 未配则为空 → llm.py 不启用。
+          ASTOCK_FALLBACK_BASE_URL: ${{ secrets.ASTOCK_FALLBACK_BASE_URL }}
+          ASTOCK_FALLBACK_KEY: ${{ secrets.ASTOCK_FALLBACK_KEY }}
+          ASTOCK_FALLBACK_MODEL: ${{ secrets.ASTOCK_FALLBACK_MODEL }}
           PYTHONIOENCODING: utf-8
           PYTHONUNBUFFERED: "1"
         run: python main.py
